@@ -129,7 +129,7 @@ jobs:
           jq -e '.skipped == []' "$RUNNER_TEMP/ran.json" > /dev/null ||
             { echo "::error::Some tests were skipped. Fix them, or list them in allowed-skips."; exit 1; }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:
           name: playwright-report
