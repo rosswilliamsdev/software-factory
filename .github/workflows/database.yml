@@ -1,0 +1,107 @@
+name: Database
+
+# Shared: applies the migrations to an empty database, then runs the tests that
+# need one. They get their own database, so they can delete everything in it.
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds package.json
+        type: string
+        default: "."
+      node-version:
+        description: The version production runs
+        type: string
+        default: "22"
+      env:
+        description: Dummy settings, one NAME=value per line. Never put a real secret here.
+        type: string
+        default: ""
+      postgres-version:
+        description: The major version production runs
+        type: string
+        default: "17"
+      database-tests:
+        description: Arguments for vitest, such as the folder with the database tests
+        type: string
+        required: true
+      allowed-skips:
+        description: Full names of tests that may be skipped, one per line
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  database:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+
+    services:
+      postgres:
+        image: postgres:${{ inputs.postgres-version }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_db
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_db
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_db
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Apply settings
+        env:
+          SETTINGS: ${{ inputs.env }}
+        run: printf '%s\n' "$SETTINGS" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Apply migrations
+        run: npx prisma generate && npx prisma migrate deploy
+
+      # One file at a time, because the files share a database
+      - name: Run database tests
+        env:
+          TESTS: ${{ inputs.database-tests }}
+        run: |
+          set -f # Pass patterns to vitest as they are
+          # shellcheck disable=SC2086 # Split the arguments
+          npx vitest run $TESTS --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/tests.json"
+
+      # A skipped test looks like a pass, so check what really ran
+      - name: Check that tests ran
+        env:
+          ALLOWED: ${{ inputs.allowed-skips }}
+        run: |
+          jq --arg allowed "$ALLOWED" '
+            ($allowed | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $ok
+            | [.testResults[].assertionResults[] | {name: .fullName, ran: (.status == "passed")}]
+            | {
+                passed: map(select(.ran)) | length,
+                skipped: map(select((.ran | not) and (.name as $n | $ok | index([$n]) | not)) | .name)
+              }' "$RUNNER_TEMP/tests.json" | tee "$RUNNER_TEMP/ran.json"
+          jq -e '.passed > 0' "$RUNNER_TEMP/ran.json" > /dev/null ||
+            { echo "::error::No tests ran"; exit 1; }
+          jq -e '.skipped == []' "$RUNNER_TEMP/ran.json" > /dev/null ||
+            { echo "::error::Some tests were skipped. Fix them, or list them in allowed-skips."; exit 1; }

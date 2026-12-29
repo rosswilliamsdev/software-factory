@@ -1,0 +1,39 @@
+name: Audit
+
+# Shared: known vulnerabilities in dependencies. Don't make this a required
+# check: a new advisory would block pull requests that have nothing to do with it.
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds package-lock.json
+        type: string
+        default: "."
+      level:
+        description: Lowest severity that fails the check
+        type: string
+        default: high
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Check for vulnerabilities
+        env:
+          LEVEL: ${{ inputs.level }}
+        run: npm audit --audit-level="$LEVEL"

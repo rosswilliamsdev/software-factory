@@ -1,0 +1,92 @@
+name: Quality
+
+# Shared: type check, lint, unit tests and build
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds package.json
+        type: string
+        default: "."
+      node-version:
+        description: The version production runs
+        type: string
+        default: "22"
+      env:
+        description: Dummy settings, one NAME=value per line. Never put a real secret here.
+        type: string
+        default: ""
+      unit-tests:
+        description: Arguments for vitest. Leave out tests that need a database.
+        type: string
+        default: ""
+      allowed-skips:
+        description: Full names of tests that may be skipped, one per line
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Apply settings
+        env:
+          SETTINGS: ${{ inputs.env }}
+        run: printf '%s\n' "$SETTINGS" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: if [ -f prisma/schema.prisma ]; then npx prisma generate; fi
+
+      - name: Type check
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Run unit tests
+        env:
+          TESTS: ${{ inputs.unit-tests }}
+        run: |
+          set -f # Pass patterns to vitest as they are
+          # shellcheck disable=SC2086 # Split the arguments
+          npx vitest run $TESTS --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/tests.json"
+
+      # A skipped test looks like a pass, so check what really ran
+      - name: Check that tests ran
+        env:
+          ALLOWED: ${{ inputs.allowed-skips }}
+        run: |
+          jq --arg allowed "$ALLOWED" '
+            ($allowed | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $ok
+            | [.testResults[].assertionResults[] | {name: .fullName, ran: (.status == "passed")}]
+            | {
+                passed: map(select(.ran)) | length,
+                skipped: map(select((.ran | not) and (.name as $n | $ok | index([$n]) | not)) | .name)
+              }' "$RUNNER_TEMP/tests.json" | tee "$RUNNER_TEMP/ran.json"
+          jq -e '.passed > 0' "$RUNNER_TEMP/ran.json" > /dev/null ||
+            { echo "::error::No tests ran"; exit 1; }
+          jq -e '.skipped == []' "$RUNNER_TEMP/ran.json" > /dev/null ||
+            { echo "::error::Some tests were skipped. Fix them, or list them in allowed-skips."; exit 1; }
+
+      - name: Build
+        run: npm run build

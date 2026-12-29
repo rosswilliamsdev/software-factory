@@ -1,0 +1,138 @@
+name: End-to-end
+
+# Shared: Playwright against the app, with a temporary seeded database
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Folder that holds package.json
+        type: string
+        default: "."
+      node-version:
+        description: The version production runs
+        type: string
+        default: "22"
+      env:
+        description: Dummy settings, one NAME=value per line. Never put a real secret here.
+        type: string
+        default: ""
+      postgres-version:
+        description: The major version production runs
+        type: string
+        default: "17"
+      e2e-tests:
+        description: Arguments for playwright test, such as --config
+        type: string
+        default: ""
+      prepare:
+        description: Command to run after the migrations, such as npm run seed
+        type: string
+        default: ""
+      generated-secrets:
+        description: Settings to fill with a random value for this run, such as NEXTAUTH_SECRET, one per line
+        type: string
+        default: ""
+      allowed-skips:
+        description: Full names of tests that may be skipped, one per line
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+
+    services:
+      postgres:
+        image: postgres:${{ inputs.postgres-version }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: test_db
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 5432:5432
+
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/test_db
+
+    # No repository secrets: GitHub withholds them from Dependabot's pull requests
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - name: Apply settings
+        env:
+          SETTINGS: ${{ inputs.env }}
+        run: printf '%s\n' "$SETTINGS" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate secrets for this run
+        env:
+          NAMES: ${{ inputs.generated-secrets }}
+        run: |
+          for name in $NAMES; do
+            echo "$name=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          done
+
+      - name: Prepare database
+        env:
+          PREPARE: ${{ inputs.prepare }}
+        run: |
+          if [ -f prisma/schema.prisma ]; then npx prisma generate && npx prisma migrate deploy; fi
+          if [ -n "$PREPARE" ]; then bash -eo pipefail -c "$PREPARE"; fi
+
+      - name: Install browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Run end-to-end tests
+        env:
+          TESTS: ${{ inputs.e2e-tests }}
+          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ runner.temp }}/tests.json
+          PLAYWRIGHT_HTML_OPEN: never
+        run: |
+          set -f # Pass patterns to playwright as they are
+          # shellcheck disable=SC2086 # Split the arguments
+          npx playwright test $TESTS --reporter=list,json,html
+
+      # A skipped test looks like a pass, so check what really ran
+      - name: Check that tests ran
+        env:
+          ALLOWED: ${{ inputs.allowed-skips }}
+        run: |
+          jq --arg allowed "$ALLOWED" '
+            ($allowed | split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $ok
+            | [.. | objects | select(has("tests") and has("ok")) | {name: .title, ran: (.tests | all(.status != "skipped"))}]
+            | {
+                passed: map(select(.ran)) | length,
+                skipped: map(select((.ran | not) and (.name as $n | $ok | index([$n]) | not)) | .name)
+              }' "$RUNNER_TEMP/tests.json" | tee "$RUNNER_TEMP/ran.json"
+          jq -e '.passed > 0' "$RUNNER_TEMP/ran.json" > /dev/null ||
+            { echo "::error::No tests ran"; exit 1; }
+          jq -e '.skipped == []' "$RUNNER_TEMP/ran.json" > /dev/null ||
+            { echo "::error::Some tests were skipped. Fix them, or list them in allowed-skips."; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: playwright-report
+          path: ${{ inputs.working-directory }}/playwright-report/
+          if-no-files-found: ignore
+          retention-days: 14

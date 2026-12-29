@@ -1,0 +1,50 @@
+name: Case
+run-name: ${{ inputs.id }}
+
+# One case of the self-test: runs a shared workflow on the sample app. Several
+# cases are meant to fail, so read the result of "Self-test" instead.
+on:
+  workflow_dispatch:
+    inputs:
+      id:
+        required: true
+      suite:
+        type: choice
+        options: [quality, database, e2e]
+        required: true
+      tests:
+        required: true
+      allowed-skips:
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    if: inputs.suite == 'quality'
+    uses: ./.github/workflows/quality.yml
+    with:
+      working-directory: sample
+      allowed-skips: ${{ inputs.allowed-skips }}
+      unit-tests: ${{ inputs.tests }}
+      env: |
+        DATABASE_URL=postgresql://dummy:dummy@localhost:5432/dummy
+
+  database:
+    if: inputs.suite == 'database'
+    uses: ./.github/workflows/database.yml
+    with:
+      working-directory: sample
+      allowed-skips: ${{ inputs.allowed-skips }}
+      database-tests: ${{ inputs.tests }}
+
+  e2e:
+    if: inputs.suite == 'e2e'
+    uses: ./.github/workflows/e2e.yml
+    with:
+      working-directory: sample
+      allowed-skips: ${{ inputs.allowed-skips }}
+      e2e-tests: ${{ inputs.tests }}
+      prepare: npm run seed
+      generated-secrets: SESSION_SECRET
